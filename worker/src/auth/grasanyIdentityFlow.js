@@ -143,7 +143,7 @@ async function refreshSessionTokens(request,env,sessionId,row,record,{fetcher=en
     const updated={...claimed,tokenEnvelope:await encryptIdentityTokens(rotated,env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY),accessExpiresAt:rotated.expiresAt};
     const saved=await identityStore.completeRefresh(env,sessionId,refreshId,updated);
     if(!saved.stored)throw new Error("identity_refresh_state_conflict");
-    return{record:updated};
+    return{record:updated,refreshTokenRotated:replacement!==tokens.refreshToken};
   }catch{
     await identityStore.deleteSession(env,sessionId);
     return{response:json({error:"identity_reauthentication_required"},401,{"set-cookie":clearSessionCookie(pilot)})};
@@ -156,12 +156,13 @@ export async function readGrasanySession(request,env,options={}){
   const sessionId=cookieValue(request,sessionCookieName(pilot));if(!sessionId)return json({authenticated:false});
   const row=await identityStore.getSession(env,sessionId),record=rowRecord(row);
   if(!record||record.expiresAt<=now||!isPilotRecord(record,pilot))return json({authenticated:false},401,{"set-cookie":clearSessionCookie(pilot)});
-  let active=record;
+  let active=record,refreshTokenRotated=false;
   if(record.accessExpiresAt<=now+REFRESH_SKEW_MS){
-    const refreshed=await refreshSessionTokens(request,env,sessionId,row,record,{...options,now,pilot});if(refreshed.response)return refreshed.response;active=refreshed.record;
+    const refreshed=await refreshSessionTokens(request,env,sessionId,row,record,{...options,now,pilot});if(refreshed.response)return refreshed.response;active=refreshed.record;refreshTokenRotated=refreshed.refreshTokenRotated;
   }
   const productAccount=await lookupSunotoProductIdentity(env,{issuer:active.issuer,subject:active.subject});
-  return json({authenticated:true,provider:"grasany_id",user:{id:active.subject,email:active.email,emailVerified:active.emailVerified},csrfToken:active.csrfToken,productAccount:{status:productAccount.status},authorization:{roles:[],entitlements:[]}});
+  return json({authenticated:true,provider:"grasany_id",user:{id:active.subject,email:active.email,emailVerified:active.emailVerified},csrfToken:active.csrfToken,productAccount:{status:productAccount.status},authorization:{roles:[],entitlements:[]},
+    ...(pilot&&{pilotTiming:{accessExpiresAt:active.accessExpiresAt,refreshTokenRotated}})});
 }
 
 export async function getGrasanyPrincipal(request,env,options={}){

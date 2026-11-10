@@ -91,7 +91,15 @@ for(const pilot of [false,true])test(`${pilot?"Production namespace pilot":"Disp
   const [stored]=rows.values();const row=JSON.parse(stored.payload);
   assert.equal(row.issuer,packet.issuer);assert.equal(row.subject,subject);
   assert.equal(stored.payload.includes("synthetic-refresh-1"),false);
-  assert.equal((await readGrasanySession(session,env,{fetcher,now:row.accessExpiresAt-1000})).status,200);
+  const refresh=await readGrasanySession(session,env,{fetcher,now:row.accessExpiresAt-1000});
+  assert.equal(refresh.status,200);
+  const renewed=await refresh.json();
+  if(pilot){
+    assert.equal(reloaded.pilotTiming.accessExpiresAt,row.accessExpiresAt);
+    assert.equal(reloaded.pilotTiming.refreshTokenRotated,false);
+    assert(renewed.pilotTiming.accessExpiresAt>reloaded.pilotTiming.accessExpiresAt);
+    assert.equal(renewed.pilotTiming.refreshTokenRotated,true);
+  }else assert.equal(renewed.pilotTiming,undefined);
   assert.equal((await decryptIdentityTokens(JSON.parse([...rows.values()][0].payload).tokenEnvelope,key)).refreshToken,"synthetic-refresh-2");
   if(pilot){
     assert.match(cookie,/^__Host-sunoto_pilot_oidc=/);
