@@ -1,0 +1,53 @@
+name: SunoTo private source capture
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact reviewed main commit
+        type: string
+        required: true
+      generation:
+        description: Fresh reviewed archive generation UUID
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: sunoto-private-source-capture
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: >-
+      github.repository == 'akshayanandraut/SunoTo' &&
+      github.repository_id == '1345595016' &&
+      github.repository_owner_id == '16624767' &&
+      github.actor_id == '16624767' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == 1 &&
+      inputs.revision == github.sha
+    environment: sunoto-private-capture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Prepare the locked capture client before binding credentials
+        run: |
+          aws --version
+          python3.12 -m venv "$RUNNER_TEMP/sunoto-capture-python"
+          "$RUNNER_TEMP/sunoto-capture-python/bin/python" -m pip install --quiet --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes -r scripts/sunoto-capture.requirements.txt
+      - name: Capture the exact original and verify private archive readback
+        run: '"$RUNNER_TEMP/sunoto-capture-python/bin/python" -I -B scripts/capture_sunoto.py'
+        env:
+          SUNOTO_CAPTURE_REVISION: ${{ inputs.revision }}
+          SUNOTO_CAPTURE_GENERATION: ${{ inputs.generation }}
+          SUNOTO_SOURCE_DB_PASSWORD: ${{ secrets.SUNOTO_SOURCE_DB_PASSWORD }}
+          SUNOTO_SOURCE_CA_PEM: ${{ secrets.SUNOTO_SOURCE_CA_PEM }}
+          SUNOTO_SOURCE_CA_SHA256: ${{ vars.SUNOTO_SOURCE_CA_SHA256 }}
+          SUNOTO_RADIO_R2_KEY_ID: ${{ secrets.SUNOTO_RADIO_R2_KEY_ID }}
+          SUNOTO_RADIO_R2_SECRET: ${{ secrets.SUNOTO_RADIO_R2_SECRET }}
+          SUNOTO_ARCHIVE_R2_KEY_ID: ${{ secrets.SUNOTO_ARCHIVE_R2_KEY_ID }}
+          SUNOTO_ARCHIVE_R2_SECRET: ${{ secrets.SUNOTO_ARCHIVE_R2_SECRET }}
