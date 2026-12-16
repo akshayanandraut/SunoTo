@@ -17,6 +17,8 @@ export const GRASANY_OIDC_PACKET=Object.freeze({
   scopes:GRASANY_REQUESTED_SCOPES
 });
 
+export const NATIVE_GRASANY_ISSUER='https://account.grasany.com/identity/v1';
+const trustedIssuer=value=>value===GRASANY_OIDC_PACKET.issuer||value===NATIVE_GRASANY_ISSUER;
 const OIDC_VARS=Object.freeze(["GRASANY_OIDC_ISSUER","GRASANY_OIDC_CLIENT_ID","GRASANY_OIDC_REDIRECT_URI","GRASANY_OIDC_TOKEN_ENCRYPTION_KEY"]);
 const REQUIRED_ACCEPTANCE=Object.freeze(["login","callback","sessionReload","refresh","logout"]);
 const toBase64Url=bytes=>{const value=new Uint8Array(bytes);let binary="";for(let offset=0;offset<value.length;offset+=0x8000)binary+=String.fromCharCode(...value.subarray(offset,offset+0x8000));return btoa(binary).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");};
@@ -42,7 +44,7 @@ export function getGrasanyIdentityReadiness(env={}){
   const redirectUri=env.GRASANY_OIDC_REDIRECT_URI;
   const encryptionKey=decodeEncryptionKey(env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY);
   for(const name of OIDC_VARS.slice(0,3))if(typeof env[name]!=="string"||!env[name].trim())blockers.push("runtime_"+name.toLowerCase()+"_missing");
-  if(issuer&&issuer!==GRASANY_OIDC_PACKET.issuer)errors.push("issuer_not_in_central_packet");
+  if(issuer&&!trustedIssuer(issuer))errors.push("issuer_not_in_central_packet");
   if(clientId&&(!GRASANY_OIDC_PACKET.clientId||clientId!==GRASANY_OIDC_PACKET.clientId))errors.push("client_not_registered");
   if(redirectUri&&!GRASANY_OIDC_PACKET.callbacks.includes(redirectUri))errors.push("callback_not_registered");
   if(env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY&&!encryptionKey)errors.push("token_encryption_key_invalid");
@@ -58,7 +60,7 @@ export function getGrasanyIdentityReadiness(env={}){
     provider:"grasany_oidc",
     packetSchemaVersion:2,
     packetCommit:"ff3c7ac4c2874538ac9cb2a92a65d098c17b82fc",
-    issuer:GRASANY_OIDC_PACKET.issuer,
+    issuer:trustedIssuer(issuer)?issuer:GRASANY_OIDC_PACKET.issuer,
     scopes:GRASANY_OIDC_PACKET.scopes,
     errors:Object.freeze(errors),
     blockers:Object.freeze(blockers),
@@ -116,11 +118,13 @@ export async function createPkceChallenge(verifier,cryptoApi=globalThis.crypto){
   const digest=await cryptoApi.subtle.digest("SHA-256",new TextEncoder().encode(verifier));return toBase64Url(digest);
 }
 
-export async function fetchOidcMetadata(fetcher=fetch){
-  const response=await fetcher(GRASANY_OIDC_PACKET.discoveryUrl,{headers:{accept:"application/json"},redirect:"manual",signal:AbortSignal.timeout(5000)});
+export async function fetchOidcMetadata(fetcher=fetch,expectedIssuer=GRASANY_OIDC_PACKET.issuer){
+  if(!trustedIssuer(expectedIssuer))throw Error('identity_issuer_invalid');
+  const response=await fetcher(expectedIssuer+'/.well-known/openid-configuration',{headers:{accept:"application/json"},redirect:"manual",signal:AbortSignal.timeout(5000)});
   if(!response.ok)throw new Error("identity_discovery_unavailable");
-  const metadata=await response.json(),issuer=new URL(GRASANY_OIDC_PACKET.issuer),endpoints=[metadata.authorization_endpoint,metadata.token_endpoint,metadata.jwks_uri];
+  const metadata=await response.json(),issuer=new URL(expectedIssuer),endpoints=[metadata.authorization_endpoint,metadata.token_endpoint,metadata.jwks_uri];
   if(metadata.issuer!==issuer.toString()||endpoints.some(value=>{try{const url=new URL(value);return url.protocol!=="https:"||url.origin!==issuer.origin||!url.pathname.startsWith(issuer.pathname+"/");}catch{return true;}}))throw new Error("identity_discovery_contract_invalid");
+  if(expectedIssuer===NATIVE_GRASANY_ISSUER&&(metadata.authorization_endpoint!==expectedIssuer+'/oauth/authorize'||metadata.token_endpoint!==expectedIssuer+'/oauth/token'||metadata.jwks_uri!==expectedIssuer+'/.well-known/jwks.json'))throw Error('identity_discovery_contract_invalid');
   if(!metadata.response_types_supported?.includes("code")||!metadata.code_challenge_methods_supported?.includes("S256")||!metadata.scopes_supported?.includes("openid")||!metadata.id_token_signing_alg_values_supported?.some(alg=>["RS256","ES256"].includes(alg)))throw new Error("identity_discovery_requirements_missing");
   return{issuer:metadata.issuer,authorizationEndpoint:metadata.authorization_endpoint,tokenEndpoint:metadata.token_endpoint,jwksUri:metadata.jwks_uri,signingAlgorithms:metadata.id_token_signing_alg_values_supported};
 }
@@ -130,7 +134,7 @@ export async function verifyGrasanyIdToken(token,{jwks,issuer=GRASANY_OIDC_PACKE
   const pieces=token.split(".");if(pieces.length!==3)throw new Error("identity_id_token_invalid");
   let header,claims,signature;
   try{header=decodeJson(pieces[0]);claims=decodeJson(pieces[1]);signature=fromBase64Url(pieces[2]);}catch{throw new Error("identity_id_token_invalid");}
-  if(!["RS256","ES256"].includes(header.alg)||typeof header.kid!=="string"||header.crit?.length||header.jku||header.x5u||!Array.isArray(jwks?.keys))throw new Error("identity_id_token_algorithm_not_supported");
+  if(!(issuer===NATIVE_GRASANY_ISSUER?['ES256']:["RS256","ES256"]).includes(header.alg)||typeof header.kid!=="string"||header.crit?.length||header.jku||header.x5u||!Array.isArray(jwks?.keys))throw new Error("identity_id_token_algorithm_not_supported");
   const matches=jwks.keys.filter(item=>item.kid===header.kid&&(!item.alg||item.alg===header.alg)&&(!item.use||item.use==="sig"));
   const key=matches.length===1?matches[0]:null;
   if(!key)throw new Error("identity_signing_key_missing");
@@ -144,7 +148,7 @@ export async function verifyGrasanyIdToken(token,{jwks,issuer=GRASANY_OIDC_PACKE
   }catch(error){if(error?.message==="identity_signature_invalid")throw error;throw new Error("identity_signature_invalid");}
   const audiences=Array.isArray(claims.aud)?claims.aud:typeof claims.aud==="string"?[claims.aud]:[];
   if(claims.iss!==issuer||!audiences.includes(audience)||audiences.length>1&&claims.azp!==audience||claims.azp&&claims.azp!==audience)throw new Error("identity_token_issuer_or_audience_invalid");
-  if(typeof claims.sub!=="string"||!claims.sub||claims.nonce!==nonce||!Number.isFinite(claims.exp)||claims.exp<=nowSeconds||!Number.isFinite(claims.iat)||claims.iat>nowSeconds+60||Number.isFinite(claims.nbf)&&claims.nbf>nowSeconds+60)throw new Error("identity_token_claims_invalid");
+  if(typeof claims.sub!=="string"||!claims.sub||(issuer===NATIVE_GRASANY_ISSUER&&!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(claims.sub))||claims.nonce!==nonce||!Number.isFinite(claims.exp)||claims.exp<=nowSeconds||!Number.isFinite(claims.iat)||claims.iat>nowSeconds+60||Number.isFinite(claims.nbf)&&claims.nbf>nowSeconds+60)throw new Error("identity_token_claims_invalid");
   return{claims,subject:claims.sub,centralAdmin:false};
 }
 

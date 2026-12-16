@@ -34,9 +34,9 @@ export function grasanyAuthHealth(env={}){return getGrasanyIdentityReadiness(env
 
 export async function beginGrasanyLogin(request,env,{fetcher=env.IDENTITY_FETCHER||env.FETCHER||fetch}={}){
   if(!getGrasanyIdentityReadiness(env).enabled)return identityUnavailableResponse();
-  const config=runtimeConfig(env),url=new URL(request.url),transaction=createOidcTransaction({returnTo:url.searchParams.get("return_to")||"/"});
+  const config=runtimeConfig(env),url=new URL(request.url),transaction={...createOidcTransaction({returnTo:url.searchParams.get("return_to")||"/"}),providerIssuer:config.issuer};
   let metadata,challenge;
-  try{[metadata,challenge]=await Promise.all([fetchOidcMetadata(fetcher),createPkceChallenge(transaction.verifier)]);}catch{return json({error:"identity_provider_unavailable"},503);}
+  try{[metadata,challenge]=await Promise.all([fetchOidcMetadata(fetcher,config.issuer),createPkceChallenge(transaction.verifier)]);}catch{return json({error:"identity_provider_unavailable"},503);}
   const expiresAt=transaction.createdAt+10*60*1000;
   const sealed=await encryptIdentityTokens(transaction,config.encryptionKey);
   const stored=await identityStore.createPending(env,transaction.state,{encrypted:sealed,expiresAt});
@@ -56,8 +56,8 @@ export async function completeGrasanyCallback(request,env,{fetcher=env.IDENTITY_
   let transaction;
   try{transaction=await decryptIdentityTokens(pendingEnvelope.encrypted,env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY);}catch{return json({error:"identity_transaction_invalid"},400);}
   if(transaction.pilot||transaction.state!==state||now-transaction.createdAt>10*60*1000)return json({error:"identity_transaction_expired"},400);
-  const config=runtimeConfig(env);let metadata;
-  try{metadata=await fetchOidcMetadata(fetcher);}catch{return json({error:"identity_provider_unavailable"},503);}
+  const config=runtimeConfig(env);if((transaction.providerIssuer||GRASANY_OIDC_PACKET.issuer)!==config.issuer)return json({error:'identity_transaction_expired'},400);let metadata;
+  try{metadata=await fetchOidcMetadata(fetcher,config.issuer);}catch{return json({error:"identity_provider_unavailable"},503);}
   const body=new URLSearchParams({grant_type:"authorization_code",code,client_id:config.clientId,redirect_uri:config.redirectUri,code_verifier:transaction.verifier});let tokenResponse;
   try{tokenResponse=await fetcher(metadata.tokenEndpoint,{method:"POST",headers:tokenRequestHeaders(),body,redirect:"manual",signal:AbortSignal.timeout(10000)});}catch{return json({error:"identity_provider_unavailable"},503);}
   if(!tokenResponse.ok)return json({error:"identity_code_exchange_failed"},401);
@@ -67,7 +67,7 @@ export async function completeGrasanyCallback(request,env,{fetcher=env.IDENTITY_
   if(!jwksResponse.ok)return json({error:"identity_signing_keys_unavailable"},503);
   let verified;try{verified=await verifyGrasanyIdToken(tokens.idToken,{jwks:await jwksResponse.json().catch(()=>null),issuer:metadata.issuer,audience:config.clientId,nonce:transaction.nonce});}catch{return json({error:"identity_token_validation_failed"},401);}
   const sessionId=randomOpaqueId(),csrfToken=randomOpaqueId(),record={
-    version:1,issuer:metadata.issuer,subject:verified.subject,email:typeof verified.claims.email==="string"?verified.claims.email:null,
+    version:1,issuer:GRASANY_OIDC_PACKET.issuer,providerIssuer:metadata.issuer,subject:verified.subject,email:typeof verified.claims.email==="string"?verified.claims.email:null,
     emailVerified:verified.claims.email_verified===true,centralAdmin:false,csrfToken,tokenEnvelope:await encryptIdentityTokens(tokens,config.encryptionKey),
     createdAt:now,accessExpiresAt:tokens.expiresAt,expiresAt:now+SESSION_TTL_MS
   };
@@ -87,7 +87,7 @@ async function refreshSessionTokens(request,env,sessionId,row,record,{fetcher=en
   try{
     const tokens=await decryptIdentityTokens(claimed.tokenEnvelope,env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY);
     if(!tokens.refreshToken)throw new Error("refresh_token_missing");
-    const metadata=await fetchOidcMetadata(fetcher),config=runtimeConfig(env),body=new URLSearchParams({grant_type:"refresh_token",refresh_token:tokens.refreshToken,client_id:config.clientId});
+    const config=runtimeConfig(env),metadata=await fetchOidcMetadata(fetcher,config.issuer),body=new URLSearchParams({grant_type:"refresh_token",refresh_token:tokens.refreshToken,client_id:config.clientId});
     const response=await fetcher(metadata.tokenEndpoint,{method:"POST",headers:tokenRequestHeaders(),body,redirect:"manual",signal:AbortSignal.timeout(10000)});
     if(!response.ok)throw new Error("identity_refresh_rejected");
     const next=await response.json().catch(()=>null);
@@ -108,7 +108,7 @@ export async function readGrasanySession(request,env,options={}){
   if(!getGrasanyIdentityReadiness(env).enabled)return identityUnavailableResponse();
   const now=options.now??Date.now(),sessionId=cookieValue(request);if(!sessionId)return json({authenticated:false});
   const row=await identityStore.getSession(env,sessionId),record=rowRecord(row);
-  if(!record||record.pilot||record.expiresAt<=now)return json({authenticated:false},401,{"set-cookie":clearSessionCookie()});
+  if(!record||record.pilot||(record.providerIssuer||GRASANY_OIDC_PACKET.issuer)!==runtimeConfig(env).issuer||record.expiresAt<=now)return json({authenticated:false},401,{"set-cookie":clearSessionCookie()});
   let active=record;
   if(record.accessExpiresAt<=now+REFRESH_SKEW_MS){
     const refreshed=await refreshSessionTokens(request,env,sessionId,row,record,{...options,now});if(refreshed.response)return refreshed.response;active=refreshed.record;
@@ -121,7 +121,7 @@ export async function getGrasanyPrincipal(request,env,options={}){
   if(!getGrasanyIdentityReadiness(env).enabled)return{error:"identity_service_not_configured"};
   const now=options.now??Date.now(),sessionId=cookieValue(request);if(!sessionId)return null;
   const row=await identityStore.getSession(env,sessionId),record=rowRecord(row);
-  if(!record||record.pilot||record.expiresAt<=now)return null;
+  if(!record||record.pilot||(record.providerIssuer||GRASANY_OIDC_PACKET.issuer)!==runtimeConfig(env).issuer||record.expiresAt<=now)return null;
   let active=record;
   if(record.accessExpiresAt<=now+REFRESH_SKEW_MS){
     const refreshed=await refreshSessionTokens(request,env,sessionId,row,record,{...options,now});if(refreshed.response)return{error:"identity_session_unavailable",response:refreshed.response};active=refreshed.record;
