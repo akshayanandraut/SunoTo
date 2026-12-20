@@ -90,6 +90,10 @@ class_name = "HeartbeatGuardShard"
 binding = "RADIO_BUCKET"
 bucket_name = "sunoto-radio"
 
+[[services]]
+binding = "GRASANY_CORE"
+service = "grasany-core-compat-preview"
+
 [ai]
 binding = "AI"
 
