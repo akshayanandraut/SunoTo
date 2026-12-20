@@ -30,9 +30,23 @@ function tokenRequestHeaders(){return{"content-type":"application/x-www-form-url
 function runtimeConfig(env){return{issuer:env.GRASANY_OIDC_ISSUER,clientId:env.GRASANY_OIDC_CLIENT_ID,redirectUri:env.GRASANY_OIDC_REDIRECT_URI,encryptionKey:env.GRASANY_OIDC_TOKEN_ENCRYPTION_KEY};}
 
 
+function identityFetcher(env){
+  if(env.IDENTITY_FETCHER)return env.IDENTITY_FETCHER;
+  if(env.GRASANY_OIDC_ISSUER==='https://account.grasany.com/identity/v1'&&typeof env.GRASANY_CORE?.fetch==='function'){
+    return (resource,init)=>{
+      const url=new URL(resource instanceof Request?resource.url:resource);
+      const method=(init?.method??(resource instanceof Request?resource.method:'GET')).toUpperCase();
+      if(url.origin!=='https://account.grasany.com'||url.username||url.password||url.search||url.hash||
+        !(method==='GET'&&['/identity/v1/.well-known/openid-configuration','/identity/v1/.well-known/jwks.json','/identity/v1/oauth/userinfo'].includes(url.pathname)||method==='POST'&&url.pathname==='/identity/v1/oauth/token'))throw new TypeError('Unapproved identity service destination');
+      return env.GRASANY_CORE.fetch(resource,{...init,redirect:'manual'});
+    };
+  }
+  return env.FETCHER||fetch;
+}
+
 export function grasanyAuthHealth(env={}){return getGrasanyIdentityReadiness(env);}
 
-export async function beginGrasanyLogin(request,env,{fetcher=env.IDENTITY_FETCHER||env.FETCHER||fetch}={}){
+export async function beginGrasanyLogin(request,env,{fetcher=identityFetcher(env)}={}){
   if(!getGrasanyIdentityReadiness(env).enabled)return identityUnavailableResponse();
   const config=runtimeConfig(env),url=new URL(request.url),transaction={...createOidcTransaction({returnTo:url.searchParams.get("return_to")||"/"}),providerIssuer:config.issuer};
   let metadata,challenge;
@@ -46,7 +60,7 @@ export async function beginGrasanyLogin(request,env,{fetcher=env.IDENTITY_FETCHE
   return new Response(null,{status:302,headers:{location:authorize.toString(),"set-cookie":loginCookie(transaction.state),"cache-control":"no-store"}});
 }
 
-export async function completeGrasanyCallback(request,env,{fetcher=env.IDENTITY_FETCHER||env.FETCHER||fetch,now=Date.now()}={}){
+export async function completeGrasanyCallback(request,env,{fetcher=identityFetcher(env),now=Date.now()}={}){
   if(!getGrasanyIdentityReadiness(env).enabled)return identityUnavailableResponse();
   const url=new URL(request.url),codes=url.searchParams.getAll("code"),states=url.searchParams.getAll("state"),errors=url.searchParams.getAll("error");
   if(codes.length!==1||states.length!==1||errors.length>1||errors.length)return json({error:"identity_callback_invalid"},400);
@@ -80,7 +94,7 @@ export async function completeGrasanyCallback(request,env,{fetcher=env.IDENTITY_
   return new Response(null,{status:303,headers});
 }
 
-async function refreshSessionTokens(request,env,sessionId,row,record,{fetcher=env.IDENTITY_FETCHER||env.FETCHER||fetch,now=Date.now()}={}){
+async function refreshSessionTokens(request,env,sessionId,row,record,{fetcher=identityFetcher(env),now=Date.now()}={}){
   const refreshId=randomOpaqueId(),claim=await identityStore.claimRefresh(env,sessionId,refreshId,now);
   if(!claim.claimed){if(claim.status===409)return{response:json({error:"identity_refresh_in_progress"},503,{"retry-after":"2"})};return{response:json({error:"identity_session_expired"},401,{"set-cookie":clearSessionCookie()})};}
   const claimed=rowRecord(claim);if(!claimed)return{response:json({error:"identity_session_invalid"},401,{"set-cookie":clearSessionCookie()})};
